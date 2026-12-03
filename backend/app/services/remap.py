@@ -102,11 +102,135 @@ def _trail(conn, media_id: int, kind: str, lba, from_phys, to_phys, detail: str)
     )
 
 
-def _proj(conn, media_id: int, kind: str, ref_id, projection: str) -> None:
+def _proj(conn, media_id: int, kind: str, ref_id, projection: str, extra: dict | None = None) -> None:
+    values = {
+        "media_id": media_id,
+        "kind": kind,
+        "ref_id": ref_id,
+        "projection": projection,
+        "at": now_iso(),
+    }
+    if extra:
+        values.update(extra)
+    cols = ",".join(values.keys())
+    placeholders = ",".join(f":{key}" for key in values)
     conn.execute(
-        "INSERT INTO verify_proj(media_id, kind, ref_id, projection, at) VALUES (?,?,?,?,?)",
-        (media_id, kind, ref_id, projection, now_iso()),
+        f"INSERT INTO verify_proj({cols}) VALUES ({placeholders})",
+        values,
     )
+
+
+TRUTH_MAP = "映射"
+TRUTH_BLOCK = "块字节"
+TRUTH_VALUES = (TRUTH_MAP, TRUTH_BLOCK)
+
+
+def get_truth(conn) -> str:
+    row = conn.execute("SELECT truth FROM verify_settings WHERE id=1").fetchone()
+    return row["truth"] if row else TRUTH_MAP
+
+
+def set_truth(conn, truth: str) -> dict:
+    if truth not in TRUTH_VALUES:
+        raise HTTPException(400, "真源只能是 映射 或 块字节")
+    conn.execute("UPDATE verify_settings SET truth=? WHERE id=1", (truth,))
+    return {"truth": truth}
+
+
+def fabricate_aligned_empty(conn, lba: int) -> dict:
+    """造场景：映射代次已加且对齐到新物理号，新块字节为空（迁写空壳）。"""
+    media = media_one(conn)
+    mapped = map_of(conn, media["id"], lba)
+    if mapped is None:
+        raise HTTPException(404, "逻辑号不在盘上")
+    spare = pick_spare(conn, media["id"])
+    if spare is None:
+        raise HTTPException(409, "没有备用块可造块空")
+    old_phys = mapped["phys_no"]
+    if spare["phys_no"] == old_phys:
+        raise HTTPException(409, "备用块与现物理号重合，换个逻辑号")
+    if block_at(conn, media["id"], old_phys) and block_at(conn, media["id"], old_phys)["kind"] == "在用":
+        conn.execute(
+            "UPDATE blocks SET kind='残留' WHERE media_id=? AND phys_no=?",
+            (media["id"], old_phys),
+        )
+    # 关键：新物理号落空且字节空，不写入任何 payload —— 代次已加、对齐、块空
+    conn.execute(
+        "UPDATE blocks SET kind='落空', payload='' WHERE id=?",
+        (spare["id"],),
+    )
+    conn.execute(
+        "UPDATE map_rows SET phys_no=?, generation=generation+1, align='对齐' WHERE id=?",
+        (spare["phys_no"], mapped["id"]),
+    )
+    # 该场景必须带有迁写事件，用于验证“迁迹有迁写事件时投影仍只跟选定真源”
+    _trail(conn, media["id"], "迁写", lba, old_phys, spare["phys_no"], "造块空：代次已加块面空")
+    return {
+        "media_id": media["id"],
+        "lba": lba,
+        "from_phys": old_phys,
+        "phys_no": spare["phys_no"],
+        "generation": conn.execute(
+            "SELECT generation FROM map_rows WHERE id=?", (mapped["id"],)
+        ).fetchone()["generation"],
+        "align": "对齐",
+        "payload": "",
+        "note": "代次已加·对齐·块面字节空",
+    }
+
+
+def _projection_row(conn, media, row: dict, truth: str) -> dict:
+    """单一投影真源函数：一次只听一种真源，生成确定性的结构化投影行。"""
+    block = block_at(conn, media["id"], row["phys_no"])
+    has_bytes = bool(block is not None and block["payload"] != "")
+    map_aligned = row["align"] == "对齐"
+    phys = row["phys_no"]
+    lba = row["lba"]
+
+    # 硬不变量：未就绪/冲突绝不与“有字节成功”同时成立
+    # 错账判定（两种真源一致）：映射称“对齐”与块面“有字节”必须同时成立或同时不成立
+    contradict = 1 if (map_aligned != has_bytes) else 0
+
+    if truth == TRUTH_MAP:
+        # 听映射行：物理号与对齐以映射为准；块空必须暴露为未就绪，不得画成有字节成功
+        if map_aligned and has_bytes:
+            state = "有字节"
+            text = f"[听映射] 逻{lba}→物{phys}·第{row['generation']}代·对齐·块有字节·有字节"
+        elif map_aligned and not has_bytes:
+            state = "未就绪"
+            text = f"[听映射] 逻{lba}→物{phys}·第{row['generation']}代·对齐·块面空·未就绪"
+        else:
+            state = "未就绪"
+            text = f"[听映射] 逻{lba}→物{phys}·第{row['generation']}代·错位·未就绪"
+    else:
+        # 听块上字节：以可读字节为准；代次再高，字节空就不能报对齐有数
+        if has_bytes:
+            state = "有字节"
+            map_word = "映射称对齐" if map_aligned else "映射称错位"
+            text = f"[听块字节] 逻{lba}→物{phys}·块有字节·{map_word}·有字节"
+        else:
+            state = "未就绪"
+            text = f"[听块字节] 逻{lba}→物{phys}·块面空·未就绪"
+
+    # 防御性硬校验：未就绪/冲突文案里不得出现“有字节成功”，有字节态必须真有 payload
+    if state == "有字节" and not has_bytes:
+        raise RuntimeError("错账：投影声称有字节但块面为空")
+    if state == "未就绪" and "有字节·有字节" in text:
+        raise RuntimeError("错账：未就绪与有字节同时成立")
+
+    return {
+        "lba": lba,
+        "phys_no": phys,
+        "generation": row["generation"],
+        "map_align": row["align"],
+        "block_kind": block["kind"] if block else "缺块",
+        "has_bytes": 1 if has_bytes else 0,
+        "truth": truth,
+        "state": state,
+        "contradict": contradict,
+        "source": f"真源={truth}",
+        "projection": text,
+    }
 
 
 def _queue_erase(conn, media_id: int, phys_no: int) -> None:
@@ -400,21 +524,53 @@ def list_trail(conn) -> list[dict]:
     return [row_dict(r) for r in rows]
 
 
-def list_verify(conn) -> list[dict]:
+def list_verify(conn) -> dict:
+    """核读列表：册面投影按逻辑号取最新一行；附当前真源与原始事件流水。"""
     media = media_one(conn)
-    rows = conn.execute(
-        "SELECT * FROM verify_proj WHERE media_id=? ORDER BY id DESC LIMIT 80",
+    truth = get_truth(conn)
+    latest = conn.execute(
+        """
+        SELECT v.* FROM verify_proj v
+        JOIN (
+          SELECT lba, MAX(id) AS max_id FROM verify_proj
+          WHERE media_id=? AND kind='册面' AND lba IS NOT NULL
+          GROUP BY lba
+        ) m ON v.id = m.max_id
+        ORDER BY v.lba
+        """,
         (media["id"],),
     ).fetchall()
-    return [row_dict(r) for r in rows]
+    events = conn.execute(
+        "SELECT * FROM verify_proj WHERE media_id=? AND kind<>'册面' ORDER BY id DESC LIMIT 40",
+        (media["id"],),
+    ).fetchall()
+    return {
+        "truth": truth,
+        "media_id": media["id"],
+        "rows": [row_dict(r) for r in latest],
+        "events": [row_dict(r) for r in events],
+    }
 
 
-def refresh_verify(conn) -> list[dict]:
+def refresh_verify(conn) -> dict:
+    """刷新核读：只按当前选定的单一真源生成投影，确定性、可复算、不跨真源跳。"""
     media = media_one(conn)
+    truth = get_truth(conn)
     maps = list_map(conn)
+    produced = []
     for row in maps:
-        block = block_at(conn, media["id"], row["phys_no"])
-        payload = block["payload"] if block else ""
-        note = f"物{row['phys_no']}·{row['align']}·{payload or '空'}"
-        _proj(conn, media["id"], "册面", row["lba"], note)
+        item = _projection_row(conn, media, row, truth)
+        _proj(conn, media["id"], "册面", item["lba"], item["projection"], extra={
+            "lba": item["lba"],
+            "phys_no": item["phys_no"],
+            "generation": item["generation"],
+            "map_align": item["map_align"],
+            "block_kind": item["block_kind"],
+            "has_bytes": item["has_bytes"],
+            "truth": item["truth"],
+            "state": item["state"],
+            "contradict": item["contradict"],
+            "source": item["source"],
+        })
+        produced.append(item)
     return list_verify(conn)

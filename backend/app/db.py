@@ -89,7 +89,21 @@ def init_schema(conn: sqlite3.Connection) -> None:
           kind TEXT NOT NULL,
           ref_id INTEGER,
           projection TEXT NOT NULL,
-          at TEXT NOT NULL
+          at TEXT NOT NULL,
+          lba INTEGER,
+          phys_no INTEGER,
+          generation INTEGER,
+          map_align TEXT NOT NULL DEFAULT '',
+          block_kind TEXT NOT NULL DEFAULT '',
+          has_bytes INTEGER NOT NULL DEFAULT 0,
+          truth TEXT NOT NULL DEFAULT '',
+          state TEXT NOT NULL DEFAULT '',
+          contradict INTEGER NOT NULL DEFAULT 0,
+          source TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS verify_settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          truth TEXT NOT NULL DEFAULT '映射'
         );
         CREATE TABLE IF NOT EXISTS block_rules (
           id INTEGER PRIMARY KEY,
@@ -101,3 +115,25 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    _add_columns(conn, "verify_proj", {
+        "lba": "INTEGER",
+        "phys_no": "INTEGER",
+        "generation": "INTEGER",
+        "map_align": "TEXT NOT NULL DEFAULT ''",
+        "block_kind": "TEXT NOT NULL DEFAULT ''",
+        "has_bytes": "INTEGER NOT NULL DEFAULT 0",
+        "truth": "TEXT NOT NULL DEFAULT ''",
+        "state": "TEXT NOT NULL DEFAULT ''",
+        "contradict": "INTEGER NOT NULL DEFAULT 0",
+        "source": "TEXT NOT NULL DEFAULT ''",
+    })
+    conn.execute(
+        "INSERT OR IGNORE INTO verify_settings(id, truth) VALUES (1, '映射')"
+    )
+
+
+def _add_columns(conn, table: str, columns: dict[str, str]) -> None:
+    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, decl in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
